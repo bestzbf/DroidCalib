@@ -5,7 +5,6 @@ import numpy as np
 from lietorch import SE3
 from factor_graph import FactorGraph
 
-
 class DroidFrontend:
     def __init__(self, net, video, args):
         self.video = video
@@ -44,8 +43,41 @@ class DroidFrontend:
         self.graph.add_proximity_factors(self.t1-5, max(self.t1-self.frontend_window, 0), 
             rad=self.frontend_radius, nms=self.frontend_nms, thresh=self.frontend_thresh, beta=self.beta, remove=True)
 
+        # 原来：硬覆盖
         self.video.disps[self.t1-1] = torch.where(self.video.disps_sens[self.t1-1] > 0, 
            self.video.disps_sens[self.t1-1], self.video.disps[self.t1-1])
+
+        # k = self.t1 - 1
+        # if k >= self.warmup:
+        #     prior = self.video.disps_sens[k]
+        #     est   = self.video.disps[k].detach()
+        #     m = (prior > 0) & torch.isfinite(prior) & torch.isfinite(est)
+
+        #     if m.any():
+        #         r = (est[m] / (prior[m] + 1e-9))
+        #         med = torch.median(r)
+        #         mad = torch.median(torch.abs(r - med)) + 1e-9
+        #         inl = torch.abs(r - med) < 2.5 * 1.4826 * mad  # 2.5*MAD
+        #         if inl.any():
+        #             s = torch.median(r[inl]).item()
+        #         else:
+        #             s = med.item()
+        #         s = float(np.clip(s, 1e-2, 1e2))
+        #     else:
+        #         s = 1.0
+
+        #     self.video.disps_sens[k] = torch.where(m, s * prior, torch.zeros_like(prior))
+
+        #     # 可选：柔和初始化，不覆盖
+        #     beta = 0.2
+        #     self.video.disps[k] = torch.where(
+        #         self.video.disps_sens[k] > 0,
+        #         beta * self.video.disps_sens[k] + (1 - beta) * self.video.disps[k],
+        #         self.video.disps[k]
+        #     )
+
+
+
 
         for itr in range(self.iters1):
             self.graph.update(None, None, use_inactive=True)
@@ -64,6 +96,9 @@ class DroidFrontend:
         else:
             for itr in range(self.iters2):
                 self.graph.update(None, None, use_inactive=True)
+
+
+
 
         # set pose for next itration
         self.video.poses[self.t1] = self.video.poses[self.t1-1]
@@ -107,7 +142,7 @@ class DroidFrontend:
 
     def __call__(self):
         """ main update """
-
+        
         # do initialization
         if not self.is_initialized and self.video.counter.value == self.warmup:
             self.__initialize()

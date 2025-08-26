@@ -1,0 +1,29 @@
+python train.py -s ./case1 --eval  --model_path ./output/test/
+python render.py -m ./output/test/ --iteration 30000 --skip_train
+
+
+
+
+
+BASE_DIR="/home/zbf/Desktop/3DGS_Media/DroidCalib_/case1"
+DB_PATH="$BASE_DIR/database.db"
+IMG_PATH="$BASE_DIR/images"
+SPARSE_PATH="$BASE_DIR/sparse"
+
+colmap feature_extractor \
+   --database_path "$DB_PATH" \
+   --image_path "$IMG_PATH" \
+   --ImageReader.camera_model PINHOLE \
+   --SiftExtraction.use_gpu 1 && \
+colmap exhaustive_matcher \
+   --database_path "$DB_PATH" \
+   --SiftMatching.use_gpu 1 && \
+colmap mapper \
+   --database_path "$DB_PATH" \
+   --image_path "$IMG_PATH" \
+   --output_path "$SPARSE_PATH" \
+   --Mapper.num_threads 16 && \
+colmap model_converter \
+   --input_path "$SPARSE_PATH/0" \
+   --output_path "$SPARSE_PATH/0" \
+   --output_type PLY

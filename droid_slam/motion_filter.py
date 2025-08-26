@@ -29,6 +29,7 @@ class MotionFilter:
         self.MEAN = torch.as_tensor([0.485, 0.456, 0.406], device=self.device)[:, None, None]
         self.STDV = torch.as_tensor([0.229, 0.224, 0.225], device=self.device)[:, None, None]
         
+        
     @torch.cuda.amp.autocast(enabled=True)
     def __context_encoder(self, image):
         """ context features """
@@ -39,6 +40,9 @@ class MotionFilter:
     def __feature_encoder(self, image):
         """ features for correlation volume """
         return self.fnet(image).squeeze(0)
+
+
+
 
     @torch.cuda.amp.autocast(enabled=True)
     @torch.no_grad()
@@ -71,6 +75,13 @@ class MotionFilter:
             # approximate flow magnitude using 1 update iteration
             _, delta, weight = self.update(self.net[None], self.inp[None], corr)
 
+
+
+            # self.count = 0
+            # net, inp = self.__context_encoder(inputs[:,[0]])
+            # self.net, self.inp, self.fmap = net, inp, gmap
+            # self.video.append(tstamp, image[0], None, 1.0, depth, intrinsics / 8.0, gmap, net[0], inp[0])
+
             # check motion magnitue / add new frame to video
             if delta.norm(dim=-1).mean().item() > self.thresh:
                 self.count = 0
@@ -81,6 +92,24 @@ class MotionFilter:
             else:
                 self.count += 1
 
+
+
+
+        # if self.video.counter.value == 0:
+        #     net, inp = self.__context_encoder(inputs[:,[0]])
+        #     self.net, self.inp, self.fmap = net, inp, gmap
+        #     self.video.append(tstamp, image[0], Id, 1.0, depth, intrinsics / 8.0, gmap, net[0,0], inp[0,0])
+        # else:
+        #     coords0 = pops.coords_grid(ht, wd, device=self.device)[None,None]
+        #     corr = CorrBlock(self.fmap[None,[0]], gmap[None,[0]])(coords0)
+        #     _, delta, weight = self.update(self.net[None], self.inp[None], corr)
+        #     if delta.norm(dim=-1).mean().item() > self.thresh:
+        #         self.count = 0
+        #         net, inp = self.__context_encoder(inputs[:,[0]])
+        #         self.net, self.inp, self.fmap = net, inp, gmap
+        #         self.video.append(tstamp, image[0], None, None, depth, intrinsics / 8.0, gmap, net[0], inp[0])
+        #     else:
+        #         self.count += 1
 
 
 

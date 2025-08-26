@@ -55,7 +55,105 @@ def show_image(image):
     cv2.imshow('image', image / 255.0)
     cv2.waitKey(1)
 
+
+
+
+
+
+
+
+
+
+
+
+import numpy as np
+import cv2
+import torch
+import os
+
 def image_stream(imagedir, image_size, calib, stride, num_images, 
+                 camera_model="pinhole"):
+    """ image generator """
+
+    wd, ht = image_size
+
+    if len(calib) > 0:
+        calib = np.loadtxt(calib, delimiter=" ")
+    else:
+        example_imfile = sorted(os.listdir(imagedir))[0]
+        image = cv2.imread(os.path.join(imagedir, example_imfile))
+        if image is None:
+            raise ValueError(f"Failed to load example image: {example_imfile}")
+        h0, w0, _ = image.shape
+        calib = np.array([(w0+h0)/2, (w0+h0)/2, w0/2, h0/2, 0, 0, 0, 0, 0])
+
+    fx, fy, cx, cy = calib[:4]
+
+    # Ensure camera matrix is float32
+    K = np.eye(3, dtype=np.float32)
+    K[0,0] = fx
+    K[0,2] = cx
+    K[1,1] = fy
+    K[1,2] = cy
+
+    # Ensure distortion coefficients are float32
+    dist_coeffs = np.array(calib[4:], dtype=np.float32) if len(calib) > 4 else np.zeros(5, dtype=np.float32)
+
+    image_list = sorted(os.listdir(imagedir))[:num_images:stride]
+
+    for t, imfile in enumerate(image_list):
+        image = cv2.imread(os.path.join(imagedir, imfile))
+        if image is None:
+            print(f"Warning: Failed to load image {imfile}")
+            continue
+
+        # Ensure image is uint8 and RGB
+        if image.dtype != np.uint8:
+            print(f"Warning: Image {imfile} has dtype {image.dtype}, converting to uint8")
+            image = image.astype(np.uint8)
+
+        if len(calib) > 4:
+            # Create output image with same shape and dtype
+            undistorted_image = np.zeros_like(image, dtype=np.uint8)
+            # Debug: Print shapes and types
+            # print(f"Image {imfile}: shape={image.shape}, dtype={image.dtype}")
+            # print(f"K=\n{K}, dist_coeffs={dist_coeffs}")
+            # Perform undistortion with newCameraMatrix=K
+            cv2.undistort(image, K, dist_coeffs, undistorted_image, K)
+            image = undistorted_image
+
+        h0, w0, _ = image.shape
+        h1 = int(h0 * np.sqrt((ht * wd) / (h0 * w0)))
+        w1 = int(w0 * np.sqrt((ht * wd) / (h0 * w0)))
+
+        image = cv2.resize(image, (w1, h1))
+        image = image[:h1-h1%8, :w1-w1%8]
+        image = torch.as_tensor(image).permute(2, 0, 1)
+
+        if camera_model == "pinhole" or camera_model == "focal":
+            intrinsics = torch.as_tensor([fx, fy, cx, cy])
+        elif camera_model == "mei":
+            intrinsics = torch.as_tensor([fx, fy, cx, cy, 0])
+        else:
+            raise Exception("Camera model not implemented! Choose either \
+                             pinhole or mei model.")
+
+        h1, w1 = (image.shape[1], image.shape[2])
+        size_factor = [(w1 / w0), (h1 / h0)]
+        intrinsics[0::2] *= size_factor[0]
+        intrinsics[1::2] *= size_factor[1]
+
+        yield t, image[None], intrinsics, size_factor
+
+
+
+
+
+
+
+
+
+def image_stream_(imagedir, image_size, calib, stride, num_images, 
                  camera_model="pinhole"):
     """ image generator """
 
@@ -108,7 +206,7 @@ def image_stream(imagedir, image_size, calib, stride, num_images,
         yield t, image[None], intrinsics, size_factor
 
 
-def save_reconstruction(droid, reconstruction_path):
+def save_reconstruction_(droid, reconstruction_path):
 
     from pathlib import Path
 
@@ -127,15 +225,163 @@ def save_reconstruction(droid, reconstruction_path):
     np.save("reconstructions/{}/intrinsics.npy".format(reconstruction_path), intrinsics)
 
 
+
+
+
+import os
+import numpy as np
+from pathlib import Path
+import cv2
+
+def quaternion_to_rotation_matrix(q):
+    """Convert quaternion [qw, qx, qy, qz] to 3x3 rotation matrix."""
+    qw, qx, qy, qz = q
+    R = np.array([
+        [1 - 2*qy**2 - 2*qz**2, 2*qx*qy - 2*qz*qw, 2*qx*qz + 2*qy*qw],
+        [2*qx*qy + 2*qz*qw, 1 - 2*qx**2 - 2*qz**2, 2*qy*qz - 2*qx*qw],
+        [2*qx*qz - 2*qy*qw, 2*qy*qz + 2*qx*qw, 1 - 2*qx**2 - 2*qy**2]
+    ])
+    return R
+
+def save_reconstruction(droid, reconstruction_path, camera_model="pinhole"):
+    """
+    Save DROID-SLAM reconstruction results in COLMAP format.
+    
+    Args:
+        droid: Droid object containing reconstruction data.
+        reconstruction_path: Path to save the COLMAP reconstruction.
+        camera_model: Camera model used (e.g., "pinhole", "mei").
+    """
+    # Extract reconstruction data
+    t = droid.video.counter.value
+    tstamps = droid.video.tstamp[:t].cpu().numpy()
+    images = droid.video.images[:t].cpu().numpy()  # Shape: [N, 3, H, W]
+    disps = droid.video.disps_up[:t].cpu().numpy()  # Shape: [N, H, W]
+    poses = droid.video.poses[:t].cpu().numpy()    # Shape: [N, 7]
+    intrinsics = droid.video.intrinsics[:t].cpu().numpy()  # Shape: [N, 4 or 5]
+
+    # Debug: Check shapes
+    print(f"Poses shape: {poses.shape}")
+    print(f"Poses sample: {poses[:2]}")
+
+    # Create output directory structure for COLMAP
+    output_dir = Path(reconstruction_path)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    images_dir = output_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Save cameras.txt
+    fx, fy, cx, cy = intrinsics[0][:4]
+    if camera_model == "pinhole" or camera_model == "focal":
+        camera_model_colmap = "PINHOLE"
+        h, w = images.shape[2], images.shape[3]
+        camera_params = f"{fx} {fy} {cx} {cy}"
+    elif camera_model == "mei":
+        camera_model_colmap = "PINHOLE"
+        h, w = images.shape[2], images.shape[3]
+        camera_params = f"{fx} {fy} {cx} {cy}"
+        print("Warning: Mei camera model not fully supported in COLMAP. Using PINHOLE model.")
+    else:
+        raise ValueError(f"Unsupported camera model: {camera_model}")
+
+    with open(output_dir / "cameras.txt", "w") as f:
+        f.write("# Camera list with one line of data per camera:\n")
+        f.write("# CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n")
+        f.write(f"1 {camera_model_colmap} {w} {h} {camera_params}\n")
+
+    # 2. Save images.txt
+    with open(output_dir / "images.txt", "w") as f:
+        f.write("# Image list with two lines with data per image:\n")
+        f.write("# IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME\n")
+        f.write("# POINTS2D[] as (X, Y, POINT3D_ID)\n")
+        
+        for i in range(t):
+            # Save image file
+            img = images[i].transpose(1, 2, 0)  # Convert from [C, H, W] to [H, W, C]
+            img_name = f"{i:06d}.png"
+            img_path = images_dir / img_name
+            cv2.imwrite(str(img_path), img)
+
+            # Check pose validity
+            pose = poses[i]
+            if pose.shape != (7,):
+                print(f"Warning: Invalid pose at frame {i}, shape: {pose.shape}. Skipping.")
+                continue
+
+            # Extract quaternion and translation
+            qw, qx, qy, qz, tx, ty, tz = pose
+
+            # Construct 4x4 world-to-camera transformation matrix
+            R = quaternion_to_rotation_matrix([qw, qx, qy, qz])
+            t = np.array([tx, ty, tz])
+            pose_w2c = np.eye(4)
+            pose_w2c[:3, :3] = R
+            pose_w2c[:3, 3] = t
+
+            # Convert to camera-to-world
+            try:
+                pose_c2w = np.linalg.inv(pose_w2c)
+            except np.linalg.LinAlgError as e:
+                print(f"Error: Failed to invert pose at frame {i}: {e}")
+                continue
+
+            # Extract rotation and translation for COLMAP
+            R_c2w = pose_c2w[:3, :3]
+            t_c2w = pose_c2w[:3, 3]
+
+            # Convert rotation matrix to quaternion
+            trace = np.trace(R_c2w)
+            if trace > 0:
+                s = np.sqrt(trace + 1.0) * 2
+                qw = 0.25 * s
+                qx = (R_c2w[2, 1] - R_c2w[1, 2]) / s
+                qy = (R_c2w[0, 2] - R_c2w[2, 0]) / s
+                qz = (R_c2w[1, 0] - R_c2w[0, 1]) / s
+            else:
+                if R_c2w[0, 0] > R_c2w[1, 1] and R_c2w[0, 0] > R_c2w[2, 2]:
+                    s = np.sqrt(1.0 + R_c2w[0, 0] - R_c2w[1, 1] - R_c2w[2, 2]) * 2
+                    qw = (R_c2w[2, 1] - R_c2w[1, 2]) / s
+                    qx = 0.25 * s
+                    qy = (R_c2w[0, 1] + R_c2w[1, 0]) / s
+                    qz = (R_c2w[0, 2] + R_c2w[2, 0]) / s
+                elif R_c2w[1, 1] > R_c2w[2, 2]:
+                    s = np.sqrt(1.0 + R_c2w[1, 1] - R_c2w[0, 0] - R_c2w[2, 2]) * 2
+                    qw = (R_c2w[0, 2] - R_c2w[2, 0]) / s
+                    qx = (R_c2w[0, 1] + R_c2w[1, 0]) / s
+                    qy = 0.25 * s
+                    qz = (R_c2w[1, 2] + R_c2w[2, 1]) / s
+                else:
+                    s = np.sqrt(1.0 + R_c2w[2, 2] - R_c2w[0, 0] - R_c2w[1, 1]) * 2
+                    qw = (R_c2w[1, 0] - R_c2w[0, 1]) / s
+                    qx = (R_c2w[0, 2] + R_c2w[2, 0]) / s
+                    qy = (R_c2w[1, 2] + R_c2w[2, 1]) / s
+                    qz = 0.25 * s
+
+            # Write to images.txt
+            f.write(f"{i+1} {qw} {qx} {qy} {qz} {t_c2w[0]} {t_c2w[1]} {t_c2w[2]} 1 {img_name}\n")
+            f.write("\n")  # No 2D-3D correspondences yet
+
+    # 3. Save points3D.txt (empty for now)
+    with open(output_dir / "points3D.txt", "w") as f:
+        f.write("# 3D point list with one line of data per point:\n")
+        f.write("# POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_IDX)\n")
+        f.write("")
+
+    # Save original data for debugging
+    np.save(output_dir / "tstamps.npy", tstamps)
+    np.save(output_dir / "disps.npy", disps)
+    np.save(output_dir / "poses.npy", poses)
+    np.save(output_dir / "intrinsics.npy", intrinsics)
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument("--imagedir", type=str, help="path to image directory")
+    parser.add_argument("--imagedir", type=str,default="/home/zbf/16t/e/重建3D数据/医学/try/images/", help="path to image directory")
     parser.add_argument("--calib", default="", type=str, help="path to calibration file if available")
     parser.add_argument("--opt_intr", action="store_true", help="activate self-calibration")
     parser.add_argument("--camera_model", default="pinhole", type=str, help="pinhole or mei or focal")
     parser.add_argument("--t0", default=0, type=int, help="starting frame")
-    parser.add_argument("--stride", default=2, type=int, help="frame stride")
-    parser.add_argument("--num_images", default=None, type=int, help="using only the first n images")
+    parser.add_argument("--stride", default=1, type=int, help="frame stride")
+    parser.add_argument("--num_images", default=10, type=int, help="using only the first n images")
     parser.add_argument("--video_calib", action="store_true", help="create video with intrinsics overlay")
 
     parser.add_argument("--weights", default="droidcalib.pth")
@@ -156,7 +402,7 @@ if __name__ == '__main__':
     parser.add_argument("--backend_radius", type=int, default=2)
     parser.add_argument("--backend_nms", type=int, default=3)
     parser.add_argument("--upsample", action="store_true")
-    parser.add_argument("--reconstruction_path", help="path to saved reconstruction")
+    parser.add_argument("--reconstruction_path", default="/home/zbf/Desktop/3DGS_Media/DroidCalib/output", help="path to saved reconstruction")
     args = parser.parse_args()
 
     args.stereo = False

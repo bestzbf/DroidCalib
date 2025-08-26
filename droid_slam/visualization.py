@@ -58,7 +58,7 @@ def create_point_actor(points, colors):
     point_cloud.colors = o3d.utility.Vector3dVector(colors)
     return point_cloud
 
-def droid_visualization(video, device="cuda:0"):
+def droid_visualization_(video, device="cuda:0"):
     """ DROID visualization frontend """
 
     torch.cuda.set_device(device)
@@ -183,5 +183,160 @@ def droid_visualization(video, device="cuda:0"):
     vis.create_window(height=540, width=960)
     vis.get_render_option().load_from_json("misc/renderoption.json")
 
+    vis.run()
+    vis.destroy_window()
+
+import torch
+import cv2
+import lietorch
+import droid_backends
+import open3d as o3d
+import numpy as np
+from lietorch import SE3
+
+# ... (CAM_POINTS, CAM_LINES, white_balance, create_camera_actor, create_point_actor unchanged) ...
+
+def droid_visualization(video, device="cuda:0"):
+    """DROID visualization frontend with point cloud storage"""
+    torch.cuda.set_device(device)
+    droid_visualization.video = video
+    droid_visualization.cameras = {}
+    droid_visualization.points = {}
+    droid_visualization.warmup = 8
+    droid_visualization.scale = 1.0
+    droid_visualization.ix = 0
+    droid_visualization.camera_scale = 0.05
+    droid_visualization.filter_thresh = 0.005
+    droid_visualization.do_reset = True
+
+    # Initialize storage for point cloud and colors
+    video.points = None
+    video.colors = None
+    video.tracks = None  # Optional: for 2D-3D correspondences
+
+    def increase_filter(vis):
+        droid_visualization.filter_thresh *= 2
+        with droid_visualization.video.get_lock():
+            droid_visualization.video.dirty[:droid_visualization.video.counter.value] = True
+
+    def decrease_filter(vis):
+        droid_visualization.filter_thresh *= 0.5
+        with droid_visualization.video.get_lock():
+            droid_visualization.video.dirty[:droid_visualization.video.counter.value] = True
+    
+    def deactivate_update(vis):
+        with droid_visualization.video.get_lock():
+            droid_visualization.video.dirty[:] = False
+
+    def increase_camera(vis):
+        droid_visualization.camera_scale *= 1/0.8
+        with droid_visualization.video.get_lock():
+            droid_visualization.video.dirty[:droid_visualization.video.counter.value] = True
+    
+    def decrease_camera(vis):
+        droid_visualization.camera_scale *= 0.8
+        with droid_visualization.video.get_lock():
+            droid_visualization.video.dirty[:droid_visualization.video.counter.value] = True
+
+    def start_stop_view_resetting(vis):
+        droid_visualization.do_reset = not droid_visualization.do_reset
+
+    def animation_callback(vis):
+        cam_params = vis.get_view_control().convert_to_pinhole_camera_parameters()
+
+        with torch.no_grad():
+
+            with video.get_lock():
+                t = video.counter.value 
+                dirty_index, = torch.where(video.dirty.clone())
+                dirty_index = dirty_index
+            # with video.get_lock():
+            #     print(f"Counter: {t}, Total images: {len(video.images)}")
+            #     print(f"Dirty shape: {video.dirty.shape}, Dirty indices: {torch.where(video.dirty)[0]}")
+            #     t = video.counter.value
+            #     dirty_index = torch.arange(t, device=device)  # 强制处理所有帧
+
+
+            if len(dirty_index) == 0:
+                return
+
+            video.dirty[dirty_index] = False
+
+            poses = torch.index_select(video.poses, 0, dirty_index)
+            disps = torch.index_select(video.disps, 0, dirty_index)
+            Ps = SE3(poses).inv().matrix().cpu().numpy()
+            images = torch.index_select(video.images, 0, dirty_index)
+            images = images.cpu()[:,[2,1,0],3::8,3::8].permute(0,2,3,1) / 255.0
+            points = droid_backends.iproj(SE3(poses).inv().data, disps, video.intrinsics[0], video.model_id).cpu()
+
+
+            thresh = droid_visualization.filter_thresh * torch.ones_like(disps.mean(dim=[1,2]))
+            count = droid_backends.depth_filter(
+                video.poses, video.disps, video.intrinsics[0], dirty_index, thresh, video.model_id)
+            count = count.cpu()
+            disps = disps.cpu()
+            masks = ((count >= 2) & (disps > 0.5*disps.mean(dim=[1,2], keepdim=True)))
+
+            # Collect point clouds and tracks
+            all_points = []
+            all_colors = []
+            all_tracks = []
+
+            for i in range(len(dirty_index)):
+                pose = Ps[i]
+                ix = dirty_index[i].item()
+                mask = masks[i].reshape(-1)
+
+                pts = points[i].reshape(-1, 3)[mask].cpu().numpy()
+                clr = images[i].reshape(-1, 3)[mask.cpu().numpy()].cpu().numpy()  # Align with downsampled image
+
+                # Optional: Generate tracks (2D-3D correspondences)
+                if True:  # Disable by default; set to True if tracks are needed
+                    h, w = images.shape[1:3]  # Use downsampled image dimensions
+                    u, v = np.meshgrid(np.arange(w), np.arange(h))  # Match images shape
+                    u = u.reshape(-1)[mask.cpu().numpy()]
+                    v = v.reshape(-1)[mask.cpu().numpy()]
+                    point2D_indices = np.arange(len(pts))
+                    point3D_indices = point2D_indices + len(all_points)  # Incremental point3D_id
+                    tracks = np.stack([np.full_like(point2D_indices, ix), point2D_indices, point3D_indices], axis=1)
+                    all_tracks.append(tracks)
+
+                all_points.append(pts)
+                all_colors.append(clr)
+
+                # Add camera actor
+                cam_actor = create_camera_actor(True, droid_visualization.camera_scale)
+                cam_actor.transform(pose)
+                vis.add_geometry(cam_actor, reset_bounding_box=droid_visualization.do_reset)
+                droid_visualization.cameras[ix] = cam_actor
+
+                # Add point actor
+                point_actor = create_point_actor(pts, clr)
+                vis.add_geometry(point_actor, reset_bounding_box=droid_visualization.do_reset)
+                droid_visualization.points[ix] = point_actor
+
+            # Store combined point cloud
+            if all_points:
+                video.points = torch.from_numpy(np.concatenate(all_points, axis=0)).to(device)
+                video.colors = torch.from_numpy(np.concatenate(all_colors, axis=0)).to(device)
+                if all_tracks:
+                    video.tracks = torch.from_numpy(np.concatenate(all_tracks, axis=0)).to(device)
+                print(f"Stored point cloud: {video.points.shape[0]} points, tracks: {video.tracks.shape[0] if all_tracks else 0}")
+
+            vis.get_view_control().convert_from_pinhole_camera_parameters(cam_params)
+            vis.poll_events()
+            vis.update_renderer()
+
+    vis = o3d.visualization.VisualizerWithKeyCallback()
+    vis.register_animation_callback(animation_callback)
+    vis.register_key_callback(ord("S"), increase_filter)
+    vis.register_key_callback(ord("A"), decrease_filter)
+    vis.register_key_callback(ord("Q"), deactivate_update)
+    vis.register_key_callback(ord("M"), increase_camera)
+    vis.register_key_callback(ord("N"), decrease_camera)
+    vis.register_key_callback(ord("R"), start_stop_view_resetting)
+
+    vis.create_window(height=540, width=960)
+    vis.get_render_option().load_from_json("misc/renderoption.json")
     vis.run()
     vis.destroy_window()

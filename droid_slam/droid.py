@@ -82,7 +82,7 @@ class Droid:
     def terminate(self, stream=None):
         """ terminate the visualization process, return poses [t, q] """
 
-        del self.frontend
+        # del self.frontend
 
         torch.cuda.empty_cache()
         print("#" * 32)

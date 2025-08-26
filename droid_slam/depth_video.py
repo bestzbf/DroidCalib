@@ -17,7 +17,7 @@ from droid_net import cvx_upsample
 import geom.projective_ops as pops
 
 class DepthVideo:
-    def __init__(self, image_size=[480, 640], buffer=1024, stereo=False, device="cuda:0", 
+    def __init__(self, image_size=[480, 640], buffer=2048, stereo=False, device="cuda:0", 
                  opt_intr=True, camera_model="pinhole"):
                 
         if camera_model == "pinhole":
@@ -54,6 +54,7 @@ class DepthVideo:
 
         self.opt_intr = opt_intr
 
+        # self.is_keyframe = torch.ones(buffer, device="cuda", dtype=torch.bool).share_memory_()  # 新增：标记关键帧
 
 
         ### feature attributes ###
@@ -77,6 +78,7 @@ class DepthVideo:
         # self.dirty[index] = True
         self.tstamp[index] = item[0]
         self.images[index] = item[1]
+        # self.is_keyframe[index] = item[2] is not None  # 新增：根据pose是否为None判断关键帧
 
         if item[2] is not None:
             self.poses[index] = item[2]
@@ -87,6 +89,50 @@ class DepthVideo:
         if item[4] is not None:
             depth = item[4][3::8,3::8]
             self.disps_sens[index] = torch.where(depth>0, 1.0/depth, depth)
+
+
+        #     # 替换 droid_slam/depth_video.py L89-L92
+        #     dd = item[4].float()                               # HxW depth
+        #     inv = (1.0 / (dd + 1e-6)).clamp_max(1e4)          # HxW inverse depth
+        #     inv_ds = torch.nn.functional.interpolate(
+        #         inv[None, None], size=(self.ht, self.wd), mode="area"
+        #     )[0, 0]
+        #     inv_8x = inv_ds[3::8, 3::8]                        # 与现有坐标对齐
+        #     self.disps_sens[index] = torch.where(
+        #         torch.isfinite(inv_8x) & (inv_8x > 0), inv_8x, torch.zeros_like(inv_8x)
+        #     )
+
+
+        # if item[4] is not None:
+        #     dd = item[4].float()  # HxW depth
+        #     inv_8x = torch.nn.functional.interpolate(
+        #         (1.0 / (dd + 1e-6)).clamp(0, 1e4)[None, None],
+        #         size=(self.ht//8, self.wd//8), mode="area"
+        #     )[0, 0]
+        #     self.disps_sens[index] = torch.where(
+        #         torch.isfinite(inv_8x) & (inv_8x > 0), inv_8x, torch.zeros_like(inv_8x)
+        #     )
+
+
+
+            # if len(item[4].shape) == 3:
+            #     dd = item[4][None]
+            # elif len(item[4].shape) == 2:
+            #     dd = item[4][None, None]
+            # else:
+            #     raise Exception
+
+            # depth_8x = torch.nn.functional.interpolate(
+            #     dd, (item[1].shape[-2] // 8, item[1].shape[-1] // 8), mode="area"
+            # ).squeeze()
+            # # depth_2x = torch.nn.functional.interpolate(dd,
+            # # (item[1].shape[-2] // 2, item[1].shape[-1] // 2), mode='area').squeeze()
+
+
+
+            # self.disps[index] = torch.where(depth_8x > 0, 1.0 / depth_8x, 1e-3)
+            # self.disps_sens[index] = torch.where(depth_8x > 0, 1.0 / depth_8x, 0.0)
+
 
         if item[5] is not None:
             self.intrinsics[index] = item[5]
